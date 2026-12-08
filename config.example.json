@@ -1,0 +1,240 @@
+{
+  "version": 1,
+  "data_dir": "data",
+  "http": {
+    "host": "127.0.0.1",
+    "port": 8787
+  },
+  "defaults": {
+    "hubs": [
+      "A",
+      "B",
+      "C"
+    ],
+    "turn_timeout_seconds": 900,
+    "first_draft_deadline_seconds": 300,
+    "max_hub_rounds": 4,
+    "max_messages_per_turn": 8,
+    "max_plan_versions": 3,
+    "max_format_retries": 2,
+    "stall_seconds": 1800,
+    "adaptive_silence_seconds": 900,
+    "adaptive_no_progress_rounds": 3,
+    "adaptive_max_hub_rounds": 12,
+    "adaptive_max_tool_calls": 120,
+    "adaptive_turn_timeout_seconds": 1800,
+    "budget_max_total_tokens": null,
+    "budget_warn_ratio": 0.7,
+    "budget_soft_pause_ratio": 0.9,
+    "verify_timeout_seconds": 120,
+    "execution_wait_seconds": 1800,
+    "execution_max_tool_calls": 40,
+    "idle_warning_seconds": 300,
+    "repeat_tool_warning": 3
+  },
+  "routes": {
+    "mock": {
+      "adapter": "mock",
+      "provider": "mock",
+      "model": "mock-flash",
+      "reasoning": null
+    },
+    "official-flash": {
+      "adapter": "dsh",
+      "provider": "deepseek-official",
+      "model": "deepseek-flash",
+      "reasoning": "high",
+      "sub_executor": "adms"
+    },
+    "official-flash-high": {
+      "adapter": "dsh",
+      "provider": "deepseek-official",
+      "model": "deepseek-flash",
+      "reasoning": "high",
+      "sub_executor": "adms"
+    },
+    "official-flash-max": {
+      "adapter": "dsh",
+      "provider": "deepseek-official",
+      "model": "deepseek-flash",
+      "reasoning": "max"
+    },
+    "radeon-flash": {
+      "adapter": "dsh",
+      "provider": "radeon-cloud",
+      "model": "DeepSeek-V4.1-Flash",
+      "reasoning": null
+    },
+    "codex-local": {
+      "adapter": "codex",
+      "provider": "codex-local",
+      "model": "default",
+      "reasoning": null,
+      "windows_proxy": true
+    },
+    "codex-astra": {
+      "adapter": "codex",
+      "provider": "codex-local",
+      "model": "gpt-6.2-astra",
+      "reasoning": null,
+      "windows_proxy": true
+    },
+    "codex-sol": {
+      "adapter": "codex",
+      "provider": "codex-local",
+      "model": "gpt-6.2-sol",
+      "reasoning": "high",
+      "sub_executor": "adms",
+      "windows_proxy": true
+    },
+    "claude-local": {
+      "adapter": "claude",
+      "provider": "claude-local",
+      "model": "default",
+      "reasoning": null,
+      "windows_proxy": true
+    },
+    "claude-deepseek": {
+      "adapter": "claude",
+      "provider": "deepseek-official",
+      "model": "deepseek-flash",
+      "base_url": "https://api.deepseek.com/anthropic",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "reasoning": null,
+      "windows_proxy": true
+    },
+    "antigravity-local": {
+      "adapter": "antigravity",
+      "provider": "antigravity",
+      "model": "default",
+      "backend": "auto",
+      "windows_proxy": true,
+      "reasoning": null
+    },
+    "antigravity-hydrogen": {
+      "adapter": "antigravity",
+      "provider": "antigravity",
+      "model": "gemini-4-hydrogen-high",
+      "backend": "cli",
+      "windows_proxy": true,
+      "reasoning": "high",
+      "sub_executor": "adms"
+    },
+    "antigravity-neon": {
+      "adapter": "antigravity",
+      "provider": "antigravity",
+      "model": "gemini-4-neon-high",
+      "backend": "cli",
+      "windows_proxy": true,
+      "reasoning": "high"
+    },
+    "antigravity-carbon": {
+      "adapter": "antigravity",
+      "provider": "antigravity",
+      "model": "gemini-4-carbon-high",
+      "backend": "cli",
+      "windows_proxy": true,
+      "reasoning": "high"
+    }
+  },
+  "profiles": {
+    "mock": {
+      "hub": "mock",
+      "sub": "mock",
+      "checker": "mock"
+    },
+    "official": {
+      "hub": "official-flash-high",
+      "sub": "official-flash-high",
+      "checker": "official-flash-max"
+    },
+    "mixed": {
+      "hub": "official-flash-high",
+      "sub": "mock",
+      "checker": "official-flash-max"
+    },
+    "hybrid": {
+      "hub": "official-flash-high",
+      "sub": "official-flash-high",
+      "checker": "official-flash-max",
+      "seats": {
+        "A": "codex-local",
+        "B": "claude-local",
+        "C": "official-flash"
+      }
+    },
+    "hybrid-agy": {
+      "hub": "official-flash-high",
+      "sub": "official-flash-high",
+      "checker": "official-flash-max",
+      "seats": {
+        "A": "codex-local",
+        "B": "claude-local",
+        "C": "antigravity-local",
+        "D": "official-flash"
+      }
+    },
+    "radeon": {
+      "hub": "radeon-flash",
+      "sub": "radeon-flash",
+      "checker": "radeon-flash"
+    }
+  },
+  "dsh": {
+    "root": null,
+    "node": null,
+    "bin": null,
+    "profile": "headless",
+    "api_key_env": [
+      "DEEPSEEK_API_KEY",
+      "DASHSCOPE_API_KEY",
+      "RADEON_CLOUD_API_KEY"
+    ],
+    "extra_env": {},
+    "home": null
+  },
+  "antigravity": {
+    "bin": null,
+    "python": null,
+    "backend": "auto",
+    "cli_args": [
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--disable-slash-commands"
+    ],
+    "extra_env": {}
+  },
+  "adms": {
+    "skill_dir": null,
+    "python": null,
+    "max_wait_seconds": 1800,
+    "mock_route": {
+      "provider": "deepseek-official",
+      "model": "deepseek-flash"
+    }
+  },
+  "verifiers": [],
+  "mock": {
+    "block_until": 3,
+    "hub_delay_seconds": 0,
+    "fail_hubs": {}
+  },
+  "tooling": {
+    "mode": "workspace",
+    "hub_mode": null,
+    "hub_disable_tools": [],
+    "declare": true
+  },
+  "review": {
+    "enabled": true,
+    "pipeline": {
+      "enabled": false,
+      "reviewer": "antigravity-neon",
+      "reasoning": "high"
+    },
+    "timeout_seconds": 240,
+    "mock_verdict": null
+  }
+}

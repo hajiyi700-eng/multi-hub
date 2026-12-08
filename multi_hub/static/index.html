@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="operator-token" content="__OPERATOR_TOKEN__" />
+<title>multi-hub · 三中枢协作看板</title>
+<link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="dot" id="health-dot"></span>
+    <strong>multi-hub</strong>
+    <span class="muted" id="health-text">连接中…</span>
+  </div>
+  <div class="topbar-right">
+    <span class="muted" id="stream-state">未选择运行</span>
+    <button id="btn-refresh" class="ghost">刷新</button>
+    <button id="btn-new" class="primary">提交新任务</button>
+  </div>
+</header>
+
+<main class="layout">
+  <aside class="sidebar">
+    <h2>运行列表</h2>
+    <ul id="run-list" class="run-list"></ul>
+    <div class="sidebar-foot muted" id="meta-line"></div>
+  </aside>
+
+  <section class="content">
+    <div id="empty" class="empty">
+      <h1>选择一个运行</h1>
+      <p class="muted">左侧列表里的运行会实时更新；提交新任务后自动打开。</p>
+      <p class="muted">CLI：<code>python -B -m multi_hub create --task-file tests/fixtures/collaboration.md --profile mock</code></p>
+    </div>
+
+    <div id="run-view" class="hidden">
+      <div class="run-head">
+        <div>
+          <h1 id="run-title">—</h1>
+          <div class="muted" id="run-sub">—</div>
+          <div class="muted" id="run-files"></div>
+        </div>
+        <div class="phase-box">
+          <span id="phase-badge" class="badge">—</span>
+          <span id="pause-badge" class="badge muted-badge hidden">—</span>
+        </div>
+      </div>
+
+      <div id="run-error" class="alert hidden"></div>
+
+      <div class="actions">
+        <button id="btn-pause" class="ghost">安全暂停</button>
+        <button id="btn-resume" class="ghost">续跑</button>
+        <button id="btn-cancel" class="ghost danger">取消</button>
+        <button id="btn-run-folder" class="ghost hidden">打开运行目录</button>
+        <select id="plan-choice" aria-label="综合方案"></select>
+        <button id="btn-approve" class="primary" disabled>批准当前版本</button>
+        <span class="muted" id="approve-hint"></span>
+        <div id="branch-selection" class="branch-selection hidden"></div>
+      </div>
+
+      <h2>中枢席位</h2>
+      <div id="hubs" class="hubs"></div>
+
+      <div class="tabs">
+        <button data-tab="timeline" class="tab active">事件时间轴</button>
+        <button data-tab="plan" class="tab">候选与方案</button>
+        <button data-tab="evidence" class="tab">证据</button>
+        <button data-tab="dispatch" class="tab">子派发</button>
+        <button data-tab="usage" class="tab">用量与投递</button>
+      </div>
+
+      <div id="tab-timeline" class="tab-panel active">
+        <div class="timeline-head">
+          <label class="muted"><input type="checkbox" id="filter-quiet" /> 隐藏心跳类事件</label>
+          <span class="muted" id="event-count"></span>
+        </div>
+        <ul id="timeline" class="timeline"></ul>
+      </div>
+
+      <div id="tab-plan" class="tab-panel">
+        <div id="plan-body"></div>
+      </div>
+
+      <div id="tab-evidence" class="tab-panel">
+        <div id="evidence-body"></div>
+      </div>
+
+      <div id="tab-dispatch" class="tab-panel">
+        <div id="dispatch-body"></div>
+      </div>
+
+      <div id="tab-usage" class="tab-panel">
+        <div id="usage-body"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="modal" class="modal hidden">
+  <div class="modal-card">
+    <h2>提交新任务</h2>
+    <label for="f-project-dir">任务工作目录（讨论记录与交付放在此处）</label>
+    <div class="path-field">
+      <input id="f-project-dir" placeholder="C:\Projects\example" />
+      <button id="f-pick-project" class="ghost hidden" type="button">选择目录</button>
+    </div>
+    <p class="muted">填写已有文件夹的绝对路径。只填任务文件时，默认使用文件所在目录。</p>
+    <label for="f-file">任务文件路径（包含文件名）</label>
+    <div class="path-field">
+      <input id="f-file" placeholder="C:\Projects\example\task.md" />
+      <button id="f-pick-task" class="ghost hidden" type="button">选择文件</button>
+    </div>
+    <label for="f-task">或直接粘贴任务正文</label>
+    <textarea id="f-task" rows="6" placeholder="题面、硬约束与期望产物…"></textarea>
+    <label for="f-goal">探索目标</label>
+    <input id="f-goal" placeholder="希望弄清的问题或需要交付的结果">
+    <label for="f-acceptance">验收条件（每行一项）</label>
+    <textarea id="f-acceptance" rows="2" placeholder="需要提交的测试或报告"></textarea>
+    <label for="f-profile">运行配置</label>
+    <select id="f-profile"></select>
+    <label for="f-seat-count">中枢数量</label>
+    <select id="f-seat-count">
+      <option value="2">2 席</option>
+      <option value="3" selected>3 席</option>
+      <option value="4">4 席</option>
+      <option value="5">5 席</option>
+    </select>
+    <div class="catalog-bar">
+      <div id="f-preflight" class="preflight-strip"></div>
+      <button id="f-refresh-catalog" class="ghost tiny" type="button">刷新本机模型目录</button>
+    </div>
+    <p class="muted" id="f-catalog-note"></p>
+    <div id="f-seats" class="seat-controls"></div>
+    <p class="muted">各席独立设置模型和推理档；红色标注表示当前本机缺少对应 CLI / SDK 或凭据。</p>
+    <label for="f-sub-route">ADMS 子代理模型（sub · 推理 high）</label>
+    <div class="sub-route-row">
+      <select id="f-sub-route"></select>
+      <span id="f-sub-state" class="seat-state">—</span>
+    </div>
+    <p class="muted" id="f-sub-hint">默认跟随当前配置（实盘默认 DeepSeek Flash · DSH · high）；可指定 Gemini Hydrogen（反重力 CLI）或 Codex Sol（Codex CLI）。</p>
+    <div id="f-review-controls" class="hidden">
+      <label for="f-review-route">子任务审核模型</label>
+      <div class="review-route-row">
+        <select id="f-review-route"></select>
+        <select id="f-review-effort" aria-label="审核模型推理档位"></select>
+      </div>
+      <p class="muted">逐项审核与返修。第三轮审核未过时，自动交由 Sol 极高或 Carbon 高接续。</p>
+    </div>
+    <label>硬约束（每行一条）</label>
+    <textarea id="f-constraints" rows="3"></textarea>
+    <label>机主偏好（每行一条）</label>
+    <textarea id="f-preferences" rows="2"></textarea>
+    <div class="modal-actions">
+      <button id="f-cancel" class="ghost">取消</button>
+      <button id="f-submit" class="primary">提交</button>
+    </div>
+    <div id="f-error" class="alert hidden"></div>
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

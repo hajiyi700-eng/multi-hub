@@ -1,0 +1,12 @@
+{
+  "version": "portable-1",
+  "files": {
+    "tools/evidence.py": "645b2a13aab0561fb8b3d459479c2e66196708a8abc5ba96a2846312666d5e85",
+    "tools/local_tools.py": "547ce1f264fe5cdb9d164d175784e75f2a4ca3a094361d8c3c2e6887202c094b",
+    "tools/multi.py": "8a1a1dacfef92446e126058d426120b455f64b9606206610c7b5f49fc75c691d",
+    "tools/release.py": "bdb790b429fb4a0a04a578d091045b7d627ae9650d1b1922ab51efdef18b14d1",
+    "tools/session-read.mjs": "4657ebcafbd81b70b3b05c408e10ecadc2772bcdb8372a8ebf1aada8c578a396",
+    "tools/usage.js": "ddd8c9dd561ca844298cbecf8c72b6df5b5cadff19b2864bfba5559db029b172",
+    "tools/verify.py": "e11c4af8294c49f732bef4ed1369ed2a0250d132e63bf8a2968e12b0e187318b"
+  }
+}

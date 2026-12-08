@@ -1,0 +1,31 @@
+# runtime data: SQLite, pid file, logs, hub workspaces, ADMS projects
+/data/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+multi_hub.pid
+
+# per-run artifacts that are regenerated on every run
+/runs/
+/desktop/bin/
+
+# python
+__pycache__/
+*.py[cod]
+
+# local operator configs
+/config.json
+config.local.json
+config.a10.json
+*.local.yml
+*.local.yaml
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.lnk
+/reports/
+multi-hub-runs/
+.venv/
