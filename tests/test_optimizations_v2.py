@@ -834,7 +834,7 @@ class SemanticRepairAndSoftPauseTests(unittest.TestCase):
         self.assertEqual(store.hub(run_id, "B")["status"], protocol.HUB_FAILED)
         self.assertEqual(store.hub(run_id, "B")["failure_kind"], "semantic_reject")
 
-    def test_fixed_stall_ignores_heartbeats_and_adaptive_triggers_soft_pause(self):
+    def test_fixed_stall_ignores_heartbeats_and_adaptive_only_warns(self):
         folder = self.enterContext(tempfile.TemporaryDirectory(prefix="hub-ops1-", ignore_cleanup_errors=True))
         platform = Platform(write_config(pathlib.Path(folder)))
         self.addCleanup(platform.stop)
@@ -856,28 +856,32 @@ class SemanticRepairAndSoftPauseTests(unittest.TestCase):
         self.assertEqual(store.run(rid_fixed)["phase"], protocol.PHASE_FAILED)
         self.assertTrue(store.events(rid_fixed, types=("stalled",)))
 
-        # 2) Adaptive mode: turn silence -> progress_warning + soft_pause_triggered.
+        # 2) Adaptive mode: elapsed phase and turn silence are advisory.
         v_adapt = scheduler.create_run(
-            task_body="Adaptive soft pause test",
+            task_body="Adaptive advisory test",
             profile="mock",
             limits={
                 "workflow": "branched",
                 "execution_policy": "adaptive",
                 "adaptive_silence_seconds": 10,
+                "long_running_warning_seconds": 10,
                 "adaptive_no_progress_rounds": 2,
             },
         )
         rid_adapt = v_adapt["run"]["run_id"]
+        with store.tx() as conn:
+            store.set_phase(conn, rid_adapt, protocol.PHASE_EXPLORING)
+            conn.execute("UPDATE events SET ts='2020-01-01T00:00:00Z' WHERE run_id=?", (rid_adapt,))
         with scheduler._lock:
             scheduler._turn_activity[(rid_adapt, "turn_silent_1")] = (("waiting", 0, 0), time.monotonic() - 25)
         scheduler._check_limits(store.run(rid_adapt))
-        self.assertTrue(store.run(rid_adapt)["pause_requested"])
-        self.assertTrue(store.events(rid_adapt, types=("progress_warning",)))
-        self.assertTrue(store.events(rid_adapt, types=("soft_pause_triggered",)))
-        scheduler.resume(rid_adapt, actor="owner")
+        scheduler._check_limits(store.run(rid_adapt))
         self.assertFalse(store.run(rid_adapt)["pause_requested"])
+        self.assertTrue(store.events(rid_adapt, types=("progress_warning",)))
+        self.assertEqual(len(store.events(rid_adapt, types=("long_running_warning",))), 1)
+        self.assertFalse(store.events(rid_adapt, types=("soft_pause_triggered",)))
 
-        # 3) Adaptive mode: repeated tool errors -> stall_warning + soft_pause_triggered.
+        # 3) Adaptive mode: repeated tool errors continue with a warning.
         scheduler._check_hub_tool_errors(
             store.run(rid_adapt),
             "A",
@@ -888,9 +892,8 @@ class SemanticRepairAndSoftPauseTests(unittest.TestCase):
                 {"tool": "shell", "status": "error"},
             ],
         )
-        self.assertTrue(store.run(rid_adapt)["pause_requested"])
+        self.assertFalse(store.run(rid_adapt)["pause_requested"])
         self.assertTrue(store.events(rid_adapt, types=("stall_warning",)))
-        scheduler.resume(rid_adapt, actor="owner")
 
         # 4) Adaptive mode: healthy `no_new_findings` convergence MUST NOT soft-pause!
         with store.tx() as conn:
@@ -960,7 +963,7 @@ class SemanticRepairAndSoftPauseTests(unittest.TestCase):
                 idx + 4,
             )
         self.assertTrue(store.run(rid_adapt)["pause_requested"])
-        self.assertGreaterEqual(len(store.events(rid_adapt, types=("soft_pause_triggered",))), 3)
+        self.assertEqual(len(store.events(rid_adapt, types=("soft_pause_triggered",))), 1)
 
 
 class McpServerEndToEndTests(unittest.TestCase):

@@ -34,6 +34,7 @@ from .local_tools import (
 )
 from .model_catalog import check_effective_model
 from .proc import kill_pid_tree, popen_quiet, process_created_at
+from .run_policy import adaptive
 from .store import Store, dumps, now_iso
 
 _PERM_RANK = {"read-only": 0, "workspace-write": 1, "danger-full-access": 2}
@@ -468,6 +469,7 @@ def _compute_task_input_fingerprint(
         ],
         "permissions": job.get("permissions"),
         "stage": job.get("stage"),
+        **({"session_id": job["session_id"]} if job.get("session_id") else {}),
         "acceptance": list(job.get("acceptance") or []),
     }
     effective_route = {
@@ -812,6 +814,7 @@ def _execute_direct_jobs(
     invalidate_task_ids: Sequence[str] | set[str] | None = None,
 ) -> dict[str, Any]:
     run_id = run["run_id"]
+    advisory_runtime = adaptive(run)
     invalidated_set = {str(item) for item in (invalidate_task_ids or ())}
     # Topological order by depends_on indices (matching branch_workflow jobs)
     sorter: graphlib.TopologicalSorter = graphlib.TopologicalSorter()
@@ -1049,12 +1052,13 @@ def _execute_direct_jobs(
                     hub_id=f"sub:{task_id}",
                     purpose="sub_execution",
                     prompt=str(job["task"]),
-                    session_id=None,
+                    session_id=job.get("session_id"),
                     workdir=str(workspace),
-                    timeout_seconds=job.get("timeout_seconds"),
+                    timeout_seconds=None if advisory_runtime else job.get("timeout_seconds"),
                     route=route,
                     context={"task_id": task_id, "outputs": job.get("outputs") or []},
                     event_log=event_log,
+                    fallback_prompt=str(job["task"]),
                 ),
                 on_progress=on_progress,
             )
@@ -1209,8 +1213,11 @@ def _execute_direct_jobs(
             artifacts, missing_outputs = [], []
         else:
             pre_artifacts, pre_missing = _snapshot_declared_outputs()
+            checks = job.get("checks") or []
+            if advisory_runtime:
+                checks = [{**check, "timeout_seconds": None} for check in checks]
             checks_ok, executed = _run_checks(
-                job.get("checks") or [],
+                checks,
                 workspace,
                 permission_mode=eff_perm,
                 env_path=tool_path(config),
@@ -1256,6 +1263,10 @@ def _execute_direct_jobs(
             "usage": turn.usage,
             "effective_model": turn.effective_model,
             "effective_effort": turn.effective_effort,
+            **({"session_binding": {
+                **{key: route.get(key) for key in ("adapter", "provider", "model", "reasoning")},
+                "session_id": turn.session_id,
+            }} if passed and turn.session_id else {}),
             "model_mismatch": mismatch,
             "final_text": (turn.final_text or "")[-2000:],
             "error": err_msg,

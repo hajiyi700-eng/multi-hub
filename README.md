@@ -60,6 +60,16 @@ python -B -m multi_hub up
 
 如需安装随库提供的 [multi-hub 技能](skills/multi-hub/SKILL.md)，将该技能目录链接到客户端的技能目录。若是复制安装，可用 `MULTI_HUB_CONFIG` 指向克隆目录里的 `config.json`。客户端支持 MCP 时，可在该客户端注册本地 stdio 服务，在克隆目录运行 `python -B -m multi_hub.mcp_server`。使用绝对配置路径时，通过 `--config` 或进程环境传入。
 
+## 签发、返修与重议
+
+签发前，平台检查目标、输出归属、依赖和可观察的验收项，并给出带摘要的交接预览。待补细节的任务及其下游暂缓，独立任务继续派发。局部补签保留其他任务原来的签发记录。
+
+分支联合验收失败时，平台保存工件、命令和回执。看板支持复测、定向返修和二期重议。可以给相应的审核线路声明 `review_capabilities: ["branch_attribution"]`，让模型提出返修范围和结构化诊断探针。探针在隔离副本复验，正式交付沿用冻结的 `stage: "delivery"` 验收。机主可以在 `review.probe_runners` 注册固定命令的探针执行器。
+
+二期重议沿签发依赖传播变更，将受影响的旧工件绑定到验证任务或具名验证器。下游等待验证通过，最终验收覆盖旧工件、二期改动和公共集成。沿用 `decision_key` 的议题会保留原票、改票理由及相关证据。
+
+默认的分支执行策略为 `adaptive`。工具调用和累计 token 用量用于记录，阶段持续满 15 分钟时在时间线提示并继续运行。用 `--limit long_running_warning_seconds=900` 配置提示阈值。
+
 ## 4. CLI
 
 所有命令都接受 `--config` / `--data-dir` / `--url`；服务地址默认从数据目录的 `multi_hub.pid` 读取。
@@ -75,6 +85,8 @@ python -B -m multi_hub up
 | `watch RUN [--after N]` | 跟随 SSE 事件流，断线可从游标续读 |
 | `pause` / `resume` / `cancel RUN` | 安全暂停 / 续跑 / 取消 |
 | `approve RUN --plan ID --version N --sha256 H --branch BRANCH` | 签发共识及所选分支，可重复写 `--branch`，只执行共识用 `--common-only` |
+| `approve RUN … --preview` / `approve RUN … --handoff-sha256 H` | 查看交接清单，或签发对应的清单版本 |
+| `supplement-handoff RUN --task ID --parent-sha256 H --clarification TEXT` | 补签一个待完善的任务 |
 | `retry-branch RUN SCOPE [--task TASK_ID]` | 重试该范围中的失败 ADMS 任务，或继续已中断的原派发 |
 | `select-branch RUN SCOPE --sha256 H` | 用验收结果哈希记录机主最终选型 |
 | `message RUN --text "..." [--constraint "..."]` | 机主追加指令或补充事实 |
@@ -110,7 +122,7 @@ python -B -m multi_hub up
 **routes**（写清 `adapter`、`provider`、`model` 和可选推理档）：`mock` / `official-flash-high` / `official-flash-max` / `radeon-flash`。
 **profiles**（把 `hub`、`sub`、`checker` 三个角色映射到 route）：`mock` / `official` / `mixed` / `radeon`。
 
-运行时限制（`defaults`，可被 `--limit k=v` 覆盖）：
+运行设置（`defaults`，可被 `--limit k=v` 覆盖）。初稿截止、单轮时限、无进展上限和 token 预算适用于显式选择的固定策略。自适应策略按状态提示。
 
 | 键 | 默认 | 含义 |
 | --- | --- | --- |
@@ -123,7 +135,7 @@ python -B -m multi_hub up
 | `stall_seconds` | 900 | 无进展上限 |
 | `budget_max_total_tokens` | `null` | 总 token 上限 |
 | `execution_wait_seconds` | 1800 | 正式执行任务时限 |
-| `execution_max_tool_calls` | 40 | 正式执行任务里 worker 的工具调用上限（旧系统默认 24） |
+| `long_running_warning_seconds` | 900 | 自适应阶段的耗时提示阈值，单位为秒 |
 | `idle_warning_seconds` | 300 | 派发空闲超过该秒数时发**告警**（不中断） |
 | `repeat_tool_warning` | 3 | 连续重复同一工具的告警阈值（不中断） |
 

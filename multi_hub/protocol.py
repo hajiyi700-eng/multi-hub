@@ -447,17 +447,53 @@ def validate_action(action: Any, index: int) -> dict[str, Any]:
             stage = _int(task.get("stage", 0), "stage")
             if stage < 0:
                 raise ProtocolError("stage must be nonnegative")
-            record["execution_tasks"].append({
+            entry = {
                 "title": _require_str(task.get("title"), "title"),
                 "purpose": _require_str(task.get("purpose"), "purpose"),
                 "target_files": _str_list(task.get("target_files"), "target_files", required=True),
-                "acceptance": _str_list(task.get("acceptance"), "acceptance", required=True),
+                "acceptance": _str_list(task.get("acceptance"), "acceptance"),
                 "checks": _checks(task.get("checks")),
                 "inputs": _str_list(task.get("inputs"), "inputs"),
                 "depends_on": _str_list(task.get("depends_on"), "depends_on"),
                 "requires_common": _str_list(task.get("requires_common"), "requires_common"),
                 "stage": stage,
-            })
+            }
+            for field in ("write_paths", "interfaces", "evidence_ids", "requires_retained"):
+                if field in task:
+                    entry[field] = _str_list(task[field], field, required=field == "write_paths")
+            for field in ("execution_anchor", "needs_detail"):
+                if field in task:
+                    entry[field] = _require_str(task[field], field)
+            if "task_key" in task:
+                key = _require_str(task["task_key"], "task_key")
+                if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}", key):
+                    raise ProtocolError("task_key must be a stable ASCII identifier")
+                entry["task_key"] = key
+            record["execution_tasks"].append(entry)
+    if kind in (KIND_PROPOSAL, KIND_REVISION):
+        for field in ("integration_write_paths", "public_contracts", "changed_artifacts", "changed_contracts"):
+            if field in action:
+                record[field] = _str_list(action[field], field)
+        if "decision_key" in action:
+            key = _require_str(action["decision_key"], "decision_key")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", key):
+                raise ProtocolError("decision_key must be a stable ASCII identifier")
+            record["decision_key"] = key
+        if "artifact_dispositions" in action:
+            dispositions = action["artifact_dispositions"]
+            if not isinstance(dispositions, list) or any(not isinstance(item, dict) for item in dispositions):
+                raise ProtocolError("artifact_dispositions must be an array of objects")
+            record["artifact_dispositions"] = []
+            for item in dispositions:
+                state = item.get("state")
+                if state not in ("kept_valid", "needs_delta", "superseded_revert"):
+                    raise ProtocolError("unknown old artifact disposition")
+                record["artifact_dispositions"].append({
+                    "path": _require_str(item.get("path"), "artifact_dispositions.path"),
+                    "state": state,
+                    "verification_task_key": _optional_str(item.get("verification_task_key"), "verification_task_key"),
+                    "verifier": _optional_str(item.get("verifier"), "artifact_dispositions.verifier"),
+                })
 
     if kind == KIND_PROPOSAL:
         record["title"] = _require_str(action.get("title"), f"{where}.title")
@@ -545,6 +581,25 @@ def validate_action(action: Any, index: int) -> dict[str, Any]:
         record["question"] = _require_str(action.get("question"), f"{where}.question")
         record["purpose"] = _require_str(action.get("purpose"), f"{where}.purpose")
         record["challenge_id"] = _optional_str(action.get("challenge_id"), f"{where}.challenge_id")
+        if "rechecks_evidence_id" in action:
+            record["rechecks_evidence_id"] = _require_str(action["rechecks_evidence_id"], "rechecks_evidence_id")
+        if "replay_verifier" in action:
+            record["replay_verifier"] = _require_str(action["replay_verifier"], "replay_verifier")
+        if "version_bound" in action:
+            if not isinstance(action["version_bound"], bool):
+                raise ProtocolError("version_bound must be a boolean")
+            record["version_bound"] = action["version_bound"]
+        if "recheck_anchor" in action:
+            anchor = action["recheck_anchor"]
+            if not isinstance(anchor, dict):
+                raise ProtocolError("recheck_anchor must be an object")
+            record["recheck_anchor"] = {
+                "path": _require_str(anchor.get("path"), "recheck_anchor.path"),
+                "runtime_files": _str_list(anchor.get("runtime_files"), "recheck_anchor.runtime_files", required=True),
+            }
+            record["version_bound"] = True
+        if record.get("replay_verifier") and not record.get("recheck_anchor"):
+            raise ProtocolError("自动重放必须绑定参考资料中的锚点和运行期依赖")
         record["constraint_refs"] = _constraint_refs(action.get("constraint_refs"), f"{where}.constraint_refs")
         record["input_evidence_ids"] = _str_list(
             action.get("input_evidence_ids"), f"{where}.input_evidence_ids"
@@ -686,6 +741,25 @@ def validate_action(action: Any, index: int) -> dict[str, Any]:
                 "evidence_ids": _str_list(vote.get("evidence_ids"), "evidence_ids"),
             }
             _apply_calibration(vote_rec, vote, f"{where}.votes[{v_idx}]")
+            change = vote.get("change")
+            if change is not None:
+                if not isinstance(change, dict) or change.get("kind") not in {
+                    "empirical_refutation", "tradeoff_concession",
+                }:
+                    raise ProtocolError("改票须声明事实反证或方案权衡")
+                if change["kind"] == "empirical_refutation":
+                    vote_rec["change"] = {"kind": change["kind"]}
+                    if not vote_rec["evidence_ids"]:
+                        raise ProtocolError("事实改票须引用核验证据")
+                else:
+                    vote_rec["change"] = {
+                        "kind": change["kind"],
+                        "dimension": _require_str(change.get("dimension"), "change.dimension"),
+                        "constraint_refs": _constraint_refs(change.get("constraint_refs"), "change.constraint_refs"),
+                        "acceptance": _require_str(change.get("acceptance"), "change.acceptance"),
+                    }
+                    if change.get("cost"):
+                        vote_rec["change"]["cost"] = _require_str(change["cost"], "change.cost")
             record["votes"].append(vote_rec)
     elif kind == KIND_NO_FINDINGS:
         record["reason"] = _require_str(action.get("reason"), f"{where}.reason")

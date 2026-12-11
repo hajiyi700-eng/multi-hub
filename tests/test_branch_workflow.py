@@ -75,7 +75,7 @@ class BranchWorkflowTests(unittest.TestCase):
         run_id = view["run"]["run_id"]
         run = store.run(run_id)
         build = dict(title="Implement", purpose="Deliver code", target_files=["src/tool.py"],
-                     checks=[], acceptance=[], inputs=[], depends_on=[], requires_common=[], stage=0)
+                     checks=[], acceptance=["验收声明的输出文件"], inputs=[], depends_on=[], requires_common=[], stage=0)
         check = {**build, "title": "Test", "target_files": ["tests/test_tool.py"],
                  "inputs": ["src/tool.py"], "depends_on": ["src/tool.py"], "stage": 1}
         proposals = [dict(proposal_id=f"proposal-{seat}-01", version=1, title=seat, approach=seat,
@@ -253,7 +253,7 @@ class BranchWorkflowTests(unittest.TestCase):
         run_id = view["run"]["run_id"]
         run = store.run(run_id)
         build = dict(title="Build", purpose="Deliver solution", target_files=["src/tool.py"],
-                     checks=[], acceptance=[], inputs=[], depends_on=[], requires_common=[], stage=0)
+                     checks=[], acceptance=["验收声明的输出文件"], inputs=[], depends_on=[], requires_common=[], stage=0)
         check = {**build, "title": "Test", "target_files": ["tests/report.md"],
                  "depends_on": ["src/tool.py"], "stage": 1}
         patterns = [

@@ -132,7 +132,7 @@ function renderEvent(event) {
     {},
     el("span", { class: "eid" }, String(event.event_id)),
     el("span", { class: "ets" }, (event.ts || "").slice(11, 19)),
-    el("span", { class: "etype" }, event.type),
+    el("span", { class: "etype" }, event.type === "long_running_warning" ? "耗时提示" : event.type),
     el("span", { class: "ehub" }, event.hub_id || ""),
     el("span", { class: "edata" }, eventSummary(event)),
   );
@@ -633,7 +633,12 @@ function renderPlan(view, selected) {
             `${claim.statement} · 条件 ${claim.conditions} · 反例 ${claim.falsifier} · ` +
             (claim.receipts.map((receipt) => `${receipt.evidence_id} ${receipt.status}`).join(", ") || "待验证"))),
           el("ul", {}, Object.entries(item.votes).map(([seat, vote]) =>
-            el("li", {}, vote ? `${seat} · ${vote.verdict} · ${vote.reason} ${vote.evidence_ids.join(" ")}` : `${seat} · 缺票`))),
+            el("li", {}, vote ? [
+              `${seat} · ${vote.verdict} · ${vote.reason} ${vote.evidence_ids.join(" ")}`,
+              vote.previous_vote ? el("p", { class: "muted" },
+                `原票 ${vote.previous_vote.run_id} / ${vote.previous_vote.proposal_id}@${vote.previous_vote.version} ${vote.previous_vote.verdict} · ${vote.change.kind} ${vote.change.dimension || ""} ${vote.change.cost || ""}`)
+                : null,
+            ] : `${seat} · 缺票`))),
           el("ul", {}, item.violations.map((entry) => el("li", {}, `${entry.evidence_id} · ${entry.summary}`))),
           el("ul", {}, item.tasks.map((task) => el("li", {}, `${task.title} → ${task.target_files.join(", ")}`))),
           item.execution_error ? el("p", { class: "err" }, item.execution_error) : null,
@@ -670,6 +675,13 @@ function renderPlan(view, selected) {
   }
   if (view.delivery?.workflow === "branched") {
     box.append(el("h4", {}, "分支交付"), el("p", {}, view.delivery.root));
+    for (const task of (view.delivery.needs_detail || [])) {
+      box.append(el("div", { class: "plan-block" },
+        el("strong", {}, `待补签 · ${task.title}`),
+        el("p", {}, task.reason),
+        el("button", { class: "tiny", onclick: () => supplementHandoff(task.task_id) }, "澄清并补签"),
+      ));
+    }
     if (view.selected_result) {
       box.append(el("p", {}, `机主已选 ${view.selected_result.scope} · ${view.selected_result.selected_at}`));
     }
@@ -686,6 +698,19 @@ function renderPlan(view, selected) {
       box.append(el("div", { class: "plan-block" }, el("strong", {},
         `${scope} · ${result.status}${result.selection_reason === "abstention" ? " · 可选试做" : ""}`),
         result.error ? el("p", { class: "err" }, result.error) : null,
+        result.delivery_failure ? el("p", { class: "mono" },
+          `联合验收回执 · ${result.delivery_failure.classification} · ${result.delivery_failure.receipt_path}`) : null,
+        result.delivery_failure?.classification === "needs_attribution" && view.handoff
+          ? el("button", { class: "tiny", onclick: () => queueRepair(scope, result.delivery_failure.fingerprint) }, "定向返修")
+          : null,
+        result.delivery_failure?.classification === "needs_attribution" && view.handoff
+          ? el("button", { class: "tiny", onclick: () => diagnoseRepair(scope, result.delivery_failure.fingerprint) }, "模型归因并返修")
+          : null,
+        result.delivery_failure?.classification === "needs_attribution" && view.handoff
+          ? el("button", { class: "tiny", onclick: () => reconsiderBranch(scope, result.delivery_failure.fingerprint) }, "发起二期重议")
+          : null,
+        ...(result.diagnostic_probes || []).filter(item => item.status === "needs_probe_review")
+          .map(item => el("button", { class: "tiny", onclick: () => reviewProbe(scope, item.fingerprint) }, "复核失败探针")),
         ...(result.tasks || []).filter((task) => task.review_rounds).map((task) => el("p", {},
           `${task.task_id} · 审核 ${task.review_rounds} 轮${task.repair_route ? ` · 接力 ${task.repair_route}` : ""} · ${task.error || task.review_reason || task.status}`)),
         ...(result.plan_notes || []).map((note) => el("p", {},
@@ -703,7 +728,7 @@ function renderPlan(view, selected) {
           ? el("button", { class: "tiny", onclick: () => retryBranch(scope, null, "retry_failed") },
             `一键重试失败任务（${failedTasks.length}）`)
           : null,
-        view.phase === "completed" && result.status === "published" && result.result_sha256
+        view.phase === "completed" && !result.reconsideration_internal && result.status === "published" && result.result_sha256
           ? el("button", { class: "tiny", onclick: () => selectResult(scope, result.result_sha256) }, "选用此交付")
           : null,
         result.summary_path ? el("p", { class: "mono" }, result.summary_path) : null,
@@ -981,12 +1006,114 @@ async function approveCurrent() {
   }
   const choice = payload.branches
     ? `\n共用任务及所选分支：${payload.branches.join(", ") || "只执行共用任务"}` : "";
-  if (!window.confirm(`签发 ${payload.plan_id} v${payload.version}？\nsha256=${payload.plan_sha256}${choice}`)) return;
+  const runId = state.runId;
   try {
-    await api(`/api/runs/${state.runId}/approve`, { method: "POST", body: JSON.stringify(payload) });
-    await loadRun(state.runId, { keepTimeline: true });
+    let handoff = "";
+    if (payload.branches) {
+      const preview = await api(`/api/runs/${runId}/handoff-preview`, {
+        method: "POST", body: JSON.stringify(payload),
+      });
+      payload.handoff_sha256 = preview.manifest_sha256;
+      const scopes = Object.entries(preview.scopes)
+        .map(([id, scope]) => `${id}（${scope.task_ids.length} 项）`).join("、");
+      const deferred = preview.needs_detail
+        .map(task => `· ${task.title}（${task.reason}）`).join("\n");
+      handoff = `\n执行清单：${scopes}\n交接摘要：${payload.handoff_sha256}`;
+      if (deferred) handoff += `\n待补细节，暂缓派发：\n${deferred}`;
+      const ready = Object.values(preview.task_slices).map(({ local }) =>
+        `· ${local.title} → ${local.write_paths.join("、")} · 验收 ${local.acceptance.join("；")}`);
+      if (ready.length) handoff += `\n\n可派发任务\n${ready.join("\n")}`;
+      for (const [id, scope] of Object.entries(preview.scopes)) {
+        const impact = Object.entries(scope.artifact_impact || {}).map(([path, item]) =>
+          `· ${path} · ${item.state} ${item.reasons.join("；")} ${item.verifier || item.verification_task_key || ""}`);
+        if (impact.length) handoff += `\n\n${id} 的旧工件\n${impact.join("\n")}`;
+      }
+    }
+    if (!window.confirm(`签发 ${payload.plan_id} v${payload.version}？\nsha256=${payload.plan_sha256}${choice}${handoff}`)) return;
+    await api(`/api/runs/${runId}/approve`, { method: "POST", body: JSON.stringify(payload) });
+    if (state.runId === runId) await loadRun(runId, { keepTimeline: true });
   } catch (error) {
     window.alert(`批准失败：${error.message}`);
+  }
+}
+
+async function supplementHandoff(taskId) {
+  const runId = state.runId;
+  const parent = state.view.handoff?.manifest_sha256;
+  if (!parent) return;
+  const clarification = window.prompt("输入要签发的任务澄清。适用的全局约束与原写入范围继续生效。");
+  if (!clarification?.trim()) return;
+  try {
+    await api(`/api/runs/${runId}/handoff-supplement`, {
+      method: "POST",
+      body: JSON.stringify({ task_id: taskId, parent_sha256: parent, clarification: clarification.trim() }),
+    });
+    if (state.runId === runId) await loadRun(runId, { keepTimeline: true });
+  } catch (error) {
+    window.alert(`补签失败：${error.message}`);
+  }
+}
+
+async function queueRepair(scope, fingerprint) {
+  const runId = state.runId;
+  const taskId = window.prompt("单任务修复填写已签发任务 ID。跨任务集成修复留空。");
+  if (taskId === null) return;
+  const paths = window.prompt("列出需返修的签发文件，用逗号分隔。");
+  if (!paths?.trim()) return;
+  const rationale = window.prompt("填写故障归因、复现和须保留的接口契约。");
+  if (!rationale?.trim()) return;
+  try {
+    await api(`/api/runs/${runId}/branches/${encodeURIComponent(scope)}/repair`, {
+      method: "POST",
+      body: JSON.stringify({
+        fingerprint, task_id: taskId.trim() || null,
+        kind: taskId.trim() ? "targeted_subtask_repair" : "branch_integration_repair",
+        paths: paths.split(/[,，]/).map(path => path.trim()).filter(Boolean), rationale: rationale.trim(),
+      }),
+    });
+    if (state.runId === runId) await loadRun(runId, { keepTimeline: true });
+  } catch (error) {
+    window.alert(`返修派发失败：${error.message}`);
+  }
+}
+
+async function diagnoseRepair(scope, fingerprint) {
+  const runId = state.runId;
+  try {
+    const result = await api(`/api/runs/${runId}/branches/${encodeURIComponent(scope)}/diagnose`, {
+      method: "POST", body: JSON.stringify({ fingerprint, queue_repair: true }),
+    });
+    window.alert(`${result.repair_queued ? "已派发" : "待处理"} · ${result.kind}\n${result.rationale}`);
+    if (state.runId === runId) await loadRun(runId, { keepTimeline: true });
+  } catch (error) {
+    window.alert(`模型归因失败：${error.message}`);
+  }
+}
+
+async function reviewProbe(scope, fingerprint) {
+  const runId = state.runId;
+  try {
+    const result = await api(`/api/runs/${runId}/branches/${encodeURIComponent(scope)}/review-probe`, {
+      method: "POST", body: JSON.stringify({ fingerprint }),
+    });
+    window.alert(`${result.verdict}\n${result.rationale}`);
+    if (state.runId === runId) await loadRun(runId, { keepTimeline: true });
+  } catch (error) {
+    window.alert(`探针复核失败：${error.message}`);
+  }
+}
+
+async function reconsiderBranch(scope, fingerprint) {
+  const runId = state.runId;
+  const assumption = window.prompt("填写验收证据推翻的设计假设。提交后将创建独立的二期讨论。");
+  if (!assumption?.trim()) return;
+  try {
+    const child = await api(`/api/runs/${runId}/branches/${encodeURIComponent(scope)}/reconsider`, {
+      method: "POST", body: JSON.stringify({ fingerprint, assumption: assumption.trim() }),
+    });
+    if (state.runId === runId) window.location.hash = `#/runs/${child.run.run_id}`;
+  } catch (error) {
+    window.alert(`发起重议失败：${error.message}`);
   }
 }
 
@@ -1179,9 +1306,8 @@ function renderSeatControls(keepSelections = false) {
       for (const item of dynamicRoutes) {
         const aCheck = adapterChecks[item.adapter];
         const mark = aCheck && !aCheck.available ? " [不可用]" : "";
-        const identity = item.adapter === "dsh" ? `${item.provider}/${item.base_model}` : item.base_model;
         dynGroup.append(el("option", { value: item.route_name },
-          `${labels[item.adapter] || item.adapter} · ${item.display_name || item.base_model}（${identity}）${mark}`));
+          `${labels[item.adapter] || item.adapter} · ${item.display_name || item.base_model}（${item.base_model}）${mark}`));
       }
       route.append(dynGroup);
     }

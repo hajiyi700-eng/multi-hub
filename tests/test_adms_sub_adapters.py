@@ -176,7 +176,7 @@ class AdmsSubAdaptersEndToEndTests(unittest.TestCase):
         agy_stub = self._make_stub(
             "fake_agy",
             f"""
-            import json, os, pathlib, sys
+            import json, os, pathlib, sys, time
             raw_stdin = sys.stdin.read()
             envelope = json.loads(raw_stdin.strip())
             capture = {{
@@ -196,6 +196,8 @@ class AdmsSubAdaptersEndToEndTests(unittest.TestCase):
             ]
             for ev in events:
                 print(json.dumps(ev, ensure_ascii=False), flush=True)
+                if ev.get("event") == "step_update":
+                    time.sleep(0.75)
             """,
         )
         cfg_path = write_config(self.tmp)
@@ -206,8 +208,10 @@ class AdmsSubAdaptersEndToEndTests(unittest.TestCase):
 
         old_conv = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
         old_csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+        old_budget = os.environ.get("ADMS_MAX_TOTAL_TOKENS")
         os.environ["ANTIGRAVITY_CONVERSATION_ID"] = "parent-leak-conv"
         os.environ["ANTIGRAVITY_CSRF_TOKEN"] = "parent-leak-token"
+        os.environ["ADMS_MAX_TOTAL_TOKENS"] = "10"
         try:
             job = {
                 "id": "req-agy-001",
@@ -231,7 +235,8 @@ class AdmsSubAdaptersEndToEndTests(unittest.TestCase):
                 "risk": "low",
                 "permissions": "workspace",
                 "review_mode": "checks_only",
-                "timeout_seconds": 120,
+                "timeout_seconds": 1,
+                "max_tool_calls": 1,
             }
             record = self._submit_and_collect(bridge, project, job, "req-agy-001")
         finally:
@@ -243,6 +248,10 @@ class AdmsSubAdaptersEndToEndTests(unittest.TestCase):
                 os.environ.pop("ANTIGRAVITY_CSRF_TOKEN", None)
             else:
                 os.environ["ANTIGRAVITY_CSRF_TOKEN"] = old_csrf
+            if old_budget is None:
+                os.environ.pop("ADMS_MAX_TOTAL_TOKENS", None)
+            else:
+                os.environ["ADMS_MAX_TOTAL_TOKENS"] = old_budget
 
         self.assertEqual(record["state"], D_COLLECTED, record)
         self.assertEqual(record["result"]["counts"], {"approved": 1})

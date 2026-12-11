@@ -797,6 +797,13 @@ def cmd_approve(args) -> int:
         return _fail(
             f"cannot resolve sha256 for {plan_id} v{version}; pass --sha256 explicitly", code=2
         )
+    if args.preview:
+        preview = client.post(f"/api/runs/{args.run_id}/handoff-preview", {
+            "plan_id": plan_id, "version": int(version), "plan_sha256": sha,
+            "branches": [] if args.common_only else args.branch,
+        })
+        print(json.dumps(preview, ensure_ascii=False, indent=2))
+        return 0
     payload = client.post(
         f"/api/runs/{args.run_id}/approve",
         {
@@ -806,6 +813,7 @@ def cmd_approve(args) -> int:
             "approver": args.actor,
             "note": args.note,
             "branches": [] if args.common_only else args.branch,
+            "handoff_sha256": args.handoff_sha256,
         },
         headers={"X-Actor": args.actor},
     )
@@ -815,6 +823,16 @@ def cmd_approve(args) -> int:
         print(
             f"approved: run={args.run_id} plan={plan_id} v{version} phase={payload['phase']}"
         )
+    return 0
+
+
+def cmd_supplement_handoff(args) -> int:
+    client = _client_for(_resolve_config(args), args)
+    view = client.post(f"/api/runs/{args.run_id}/handoff-supplement", {
+        "task_id": args.task, "parent_sha256": args.parent_sha256,
+        "clarification": args.clarification, "acceptance": args.acceptance,
+    })
+    print(json.dumps(view["handoff"], ensure_ascii=False, indent=2))
     return 0
 
 
@@ -1321,6 +1339,8 @@ def build_parser() -> argparse.ArgumentParser:
     approve.add_argument("--plan", help="plan id (default: the current candidate)")
     approve.add_argument("--version", type=int, help="plan version")
     approve.add_argument("--sha256", help="plan sha256 (default: read from the current plan)")
+    approve.add_argument("--preview", action="store_true", help="compile the selected handoff without approving")
+    approve.add_argument("--handoff-sha256", help="require the exact previewed handoff digest")
     approve.add_argument("--actor", default="owner")
     approve.add_argument("--note")
     selection = approve.add_mutually_exclusive_group()
@@ -1328,6 +1348,15 @@ def build_parser() -> argparse.ArgumentParser:
     selection.add_argument("--common-only", action="store_true", help="approve only consensus work")
     approve.add_argument("--json", action="store_true")
     approve.set_defaults(func=cmd_approve)
+
+    supplement = sub.add_parser("supplement-handoff", help="sign a deferred task against an existing handoff")
+    common(supplement)
+    supplement.add_argument("run_id")
+    supplement.add_argument("--task", required=True)
+    supplement.add_argument("--parent-sha256", required=True)
+    supplement.add_argument("--clarification", required=True)
+    supplement.add_argument("--acceptance", action="append")
+    supplement.set_defaults(func=cmd_supplement_handoff)
 
     message = sub.add_parser("message", help="append an owner instruction or fact")
     common(message)

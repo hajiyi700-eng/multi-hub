@@ -24,7 +24,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Sequence
 
-from . import prompts, protocol, review
+from . import evidence_replay, handoff, prompts, protocol, review
 from .adapter_registry import sub_uses_adms
 from .adapters import AdapterError, MockRuntime, TurnRequest, TurnResult, build_adapter, session_lock
 from .adms_bridge import AdmsBridge, BridgeError, build_job
@@ -45,7 +45,7 @@ from .config import defaults as config_defaults
 from .config import resolve_profile, resolve_seats, resolve_sub_route, resolve_task_review, resolve_tooling, route_is_mock
 from .model_catalog import check_effective_model
 from .pruning import full_baseline_chars, notification_key, prune_for_hub
-from .proc import process_created_at, run_quiet
+from .proc import pid_alive, process_created_at, run_quiet
 from .store import Store, dumps, loads, now_iso
 
 _HEARTBEAT_EVENTS = ("hub_turn_progress", "dispatch_progress", "stall_warning", "progress_warning")
@@ -292,6 +292,7 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
         seat_routes: dict[str, str] | None = None,
         sub_route: str | dict[str, Any] | None = None,
         review_route: str | dict[str, Any] | None = None,
+        reconsideration: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if idempotency_key:
             cached, conflict = self.store.idempotent_lookup(
@@ -318,6 +319,9 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
         merged_limits = dict(self.limits_defaults)
         merged_limits.update(limits or {})
         merged_limits.pop("task_review", None)
+        merged_limits.pop("reconsideration", None)
+        if reconsideration:
+            merged_limits["reconsideration"] = reconsideration
         workflow = merged_limits.get("workflow", "legacy")
         if workflow not in ("branched", "legacy"):
             raise RunStateError("workflow must be branched or legacy")
@@ -361,6 +365,10 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
             raw_fd = merged_limits["first_draft_deadline_seconds"]
             if isinstance(raw_fd, bool) or not isinstance(raw_fd, (int, float)) or float(raw_fd) <= 0:
                 raise RunStateError("first_draft_deadline_seconds must be a positive number")
+        warning_seconds = merged_limits["long_running_warning_seconds"]
+        if (isinstance(warning_seconds, bool) or not isinstance(warning_seconds, (int, float))
+                or not 0 < warning_seconds < float("inf")):
+            raise RunStateError("long_running_warning_seconds must be a positive number")
         if merged_limits.get("workflow") == "branched":
             pipeline = (self.config.get("review") or {}).get("pipeline") or {}
             if pipeline.get("enabled") and not route_is_mock(roles["sub"]):
@@ -848,12 +856,14 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
         latest = self.store.dispatch(request_key) or record
         pids = list(dict.fromkeys([*pids, *_dispatch_pids(latest)]))
         killed = [pid for pid, created in pids if _kill_pid_tree(pid, created)]
+        already_exited = [pid for pid, _ in pids if pid not in killed and not pid_alive(pid)]
         self.store.emit_now(
             run_id,
             "interrupt_requested",
             hub_id=record["hub_id"],
             data={"target": "dispatch", "request_key": request_key,
-                  "pids": [pid for pid, _ in pids], "killed": killed, "actor": actor, "reason": reason},
+                  "pids": [pid for pid, _ in pids], "killed": killed, "already_exited": already_exited,
+                  "actor": actor, "reason": reason},
         )
         return self.run_view(run_id)
 
@@ -1031,6 +1041,17 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
         plan_items: list[dict[str, Any]] = []
         approval = self.store.granted_approval(run_id)
         is_execution = record.get("purpose") == "execution"
+        if is_execution and approval and request.get("approval_id") not in (None, approval["approval_id"]):
+            execution = self.store.execution_manifest(run_id) or {}
+            for supplement in execution.get("supplements", []):
+                if supplement["approval_id"] != request["approval_id"]:
+                    continue
+                signed = supplement["signed"]
+                known_keys = {f"{run_id}:{scope['id']}" for scope in signed["scopes"]}
+                if record["request_key"] in known_keys:
+                    approval = {"approval_id": supplement["approval_id"], "plan_sha256": signed["sha256"],
+                                "plan_id": signed["plan_id"], "version": signed["version"]}
+                    break
         binding = None
         if approval and is_execution:
             binding = {"approval_id": approval["approval_id"], "plan_sha256": approval["plan_sha256"],
@@ -1312,6 +1333,22 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
             if is_confirmed_hard_violation:
                 recipients = list(self._hub_ids(run))
                 affected = list(recipients)
+            request_action = request.get("action") or {}
+            version_binding = {}
+            if challenge and request_action.get("version_bound") and evidence_status == "verified":
+                version_binding = {
+                    "target_tree_sha": protocol.canonical_sha256([
+                        {"path": item["path"], "sha256": item["sha256"]} for item in artifacts
+                    ]),
+                    "target_version": challenge["target_version"],
+                    "repro_receipt": {
+                        "dispatch_id": record["dispatch_id"], "checks": request_action.get("checks") or [],
+                        **({"replay": request_action["frozen_replay"]} if request_action.get("frozen_replay") else {}),
+                    },
+                    "violated_constraint_ids": merged_constraint_refs if is_confirmed_hard_violation else [],
+                    "rechecks_evidence_id": request_action.get("rechecks_evidence_id"),
+                    "anchor": request_action.get("version_anchor"),
+                }
             self.store.add_evidence(
                 conn,
                 run_id=run_id,
@@ -1340,6 +1377,7 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
                     "challenge_id": challenge_id,
                     "challenge_snapshot": challenge,
                     "challenge_outcome": platform_review.get("challenge_outcome"),
+                    **version_binding,
                     "failure_class": self._classify_failure(record)[0],
                     "platform_review": {
                         "verdict": verdict,
@@ -2897,12 +2935,6 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
                             "repeats": streak,
                         },
                     )
-                    if adaptive(run):
-                        self._soft_pause_run(
-                            run["run_id"],
-                            reason=f"席位 {hub_id} 连续 {streak} 次调用工具 {name} 报错，已软暂停待机主确认",
-                            detail={"hub_id": hub_id, "turn_id": turn_id, "tool": name, "repeats": streak},
-                        )
                     return
             else:
                 streak = 0
@@ -3745,6 +3777,7 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
                     "message_id": existing["message_id"],
                     "duplicate": True,
                 }
+            self._check_new_decision_key(run_id, payload.get("decision_key"))
             seq = self.store.next_seq(conn, f"proposal_{hub['hub_id']}")
             proposal_id = f"proposal-{hub['hub_id']}-{seq:02d}"
             sha = protocol.canonical_sha256(
@@ -3796,6 +3829,11 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
                 },
             )
         return {"kind": "proposal", "proposal_id": proposal_id, "message_id": message_id}
+
+    def _check_new_decision_key(self, run_id: str, key: str | None) -> None:
+        if key and any(row["payload"].get("decision_key") == key
+                       for row in self._branch_messages(run_id, "proposal", "revision")):
+            raise protocol.ProtocolError(f"议题标识 {key} 已有候选，修订应引用该候选，新议题使用另一个标识")
 
     def _commit_revision(
         self,
@@ -3853,6 +3891,15 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
                     f"not the version being revised (v{previous_version})"
                 )
         with self.store.tx() as conn:
+            key = next((row["payload"]["decision_key"]
+                        for row in self._branch_messages(run_id, "proposal", "revision")
+                        if row["thread_id"] == action["target"] and row["payload"].get("decision_key")), None)
+            if key:
+                if payload.get("decision_key") not in {None, key}:
+                    raise protocol.ProtocolError(f"修订须保留议题标识 {key}")
+                payload = {**payload, "decision_key": key}
+            else:
+                self._check_new_decision_key(run_id, payload.get("decision_key"))
             self.store.set_proposal_status(conn, run_id, action["target"], "superseded")
             sha = protocol.canonical_sha256(
                 {
@@ -4463,6 +4510,18 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
             challenge = self.store.challenge(run_id, challenge_id) if challenge_id else None
             if challenge_id and not challenge:
                 raise protocol.ProtocolError(f"unknown challenge {challenge_id}")
+            recheck_id = action.get("rechecks_evidence_id")
+            if recheck_id:
+                prior = self.store.evidence(run_id, recheck_id)
+                detail = (prior or {}).get("detail") or {}
+                if (not challenge or not prior or not detail.get("violated_constraint_ids")
+                        or prior["target_proposal_id"] != challenge["target_proposal_id"]
+                        or (prior["target_version"] or 0) >= challenge["target_version"]
+                        or not set(detail["violated_constraint_ids"]) <= set(challenge.get("constraint_refs") or [])
+                        or not detail["repro_receipt"]["checks"] or action["checks"] != detail["repro_receipt"]["checks"]):
+                    raise protocol.ProtocolError("复核请求必须重放原命令并覆盖同一约束和当前候选版本")
+                action = {**action, "version_bound": True}
+                payload = {**payload, "version_bound": True}
             message_id, created = self.store.add_message(
                 conn,
                 run_id=run_id,
@@ -4579,6 +4638,20 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
         try:
             ref_stage_dir = pathlib.Path(ref_stage_ctx.name)
             _staged_refs, ref_manifest = stage_reference_snapshot(run, ref_stage_dir)
+            if declared_anchor := action.get("recheck_anchor"):
+                available = dict(ref_manifest)
+                anchor_path = self._target_path(declared_anchor["path"])
+                runtime_files = [self._target_path(path) for path in declared_anchor["runtime_files"]]
+                if any(path not in available for path in (anchor_path, *runtime_files)):
+                    raise protocol.ProtocolError("证据锚点和运行期依赖须位于授权的冻结参考资料中")
+                action["version_anchor"] = {
+                    "path": anchor_path, "sha256": available[anchor_path],
+                    "runtime_files": {path: available[path] for path in runtime_files},
+                }
+            if name := action.get("replay_verifier"):
+                constraint_ids = sorted(set((challenge or {}).get("constraint_refs") or [])
+                                        | set(action.get("constraint_refs") or []))
+                action["frozen_replay"] = evidence_replay.freeze_replay(self.config, name, constraint_ids)
             verification_key = protocol.canonical_sha256({
                 "action": {key: value for key, value in action.items() if key not in {"to", "card", "kind"}},
                 "inputs": input_snapshots, "route": sub_route,
@@ -4947,7 +5020,10 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
     ) -> list[dict[str, Any]]:
         """Run the configured deterministic verifiers for this plan candidate."""
         run_id = run["run_id"]
-        verifiers = [item for item in self.config.get("verifiers") or [] if item.get("stage") != "delivery"]
+        verifiers = [
+            item for item in self.config.get("verifiers") or []
+            if item.get("stage") not in {"delivery", "diagnostic", "recheck", "reuse"}
+        ]
         if not verifiers:
             return []
         workdir = self.run_dir(run_id) / "integration"
@@ -4966,7 +5042,7 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
             argv = [str(item) for item in (verifier.get("argv") or [])]
             if not argv:
                 continue
-            timeout = float(verifier.get("timeout_seconds") or 120)
+            timeout = None if adaptive(run) else float(verifier.get("timeout_seconds") or 120)
             cwd = workdir
             if verifier.get("cwd"):
                 candidate = pathlib.Path(str(verifier["cwd"]))
@@ -5016,6 +5092,8 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
                         "stdout": stdout[-2000:],
                         "stderr": stderr[-2000:],
                         "blocking": bool(verifier.get("blocking")),
+                        **({"global_exclusions": verifier["global_exclusions"]}
+                           if status == "verified" and isinstance(verifier.get("global_exclusions"), list) else {}),
                     },
                 )
                 self.store.emit(
@@ -5044,6 +5122,20 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
 
     # --------------------------------------------------------------- approve
 
+    def preview_handoff(
+        self, run_id: str, *, plan_id: str, version: int, plan_sha256: str, branches: list[str]
+    ) -> dict:
+        run = self.store.run(run_id)
+        if not branched(run) or run["phase"] != protocol.PHASE_AWAITING_APPROVAL:
+            raise RunStateError("当前阶段不能生成待签发交接")
+        plan = self.store.plan_version(run_id, plan_id, version)
+        if not plan or plan["sha256"] != plan_sha256 or plan["status"] != "candidate":
+            raise RunStateError("卷宗版本已变更，请重新打开候选")
+        validity = self._plan_validity(run_id, plan)
+        if not validity["valid"]:
+            raise RunStateError("；".join(validity["reasons"]))
+        return self._sign_branch_plan(run, plan, branches)["handoff_manifest"]
+
     def approve(
         self,
         run_id: str,
@@ -5054,6 +5146,7 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
         approver: str,
         note: str | None = None,
         branches: list[str] | None = None,
+        handoff_sha256: str | None = None,
     ) -> dict[str, Any]:
         run = self.store.run(run_id)
         if run["phase"] in protocol.TERMINAL_PHASES:
@@ -5098,6 +5191,11 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
                 raise RunStateError("正式交付需要可写的项目权限档")
             snapshot = (self._sign_branch_plan(current, target, branches) if branched(current)
                         else self._execution_snapshot(target))
+            manifest = snapshot.get("handoff_manifest")
+            if handoff_sha256 is not None and (
+                manifest is None or manifest["manifest_sha256"] != handoff_sha256
+            ):
+                raise RunStateError("签发交接预览已变更，请重新预览并核对")
             approval_id = self.store.add_approval(
                 conn,
                 run_id=run_id,
@@ -5108,6 +5206,8 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
                 status="granted",
                 note=note,
             )
+            if manifest is not None:
+                snapshot["handoff_manifest"] = handoff.seal(manifest, approval_id=approval_id)
             self.store.set_plan_status(conn, run_id, plan_id, int(version), "approved")
             self.store.update_run(
                 conn,
@@ -5129,6 +5229,7 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
                     "approver": approver,
                     "note": note,
                     "selected_branches": snapshot.get("selected_branches"),
+                    "handoff_sha256": (snapshot.get("handoff_manifest") or {}).get("manifest_sha256"),
                 },
             )
         self._start_execution(run_id)
@@ -5224,10 +5325,27 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
             )
 
     def _check_adaptive_progress(self, run: dict[str, Any]) -> None:
-        """Detect zero-byte dead silence on live turns without short wall-clock kills."""
+        """Record elapsed time and silence without interrupting live work."""
         if not adaptive(run) or run["paused"] or run["pause_requested"]:
             return
         run_id = run["run_id"]
+        if run["phase"] in {protocol.PHASE_EXPLORING, protocol.PHASE_EXCHANGING,
+                            protocol.PHASE_VOTING, protocol.PHASE_EXECUTING}:
+            threshold = float(self._limits(run)["long_running_warning_seconds"])
+            last = self.store.conn.execute(
+                "SELECT type, ts FROM events WHERE run_id=? "
+                "AND type IN ('phase_changed', 'resumed', 'long_running_warning') ORDER BY event_id DESC LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            if threshold > 0 and (last is None or last["type"] != "long_running_warning"):
+                started = _parse_ts(last["ts"] if last else run["created_at"])
+                elapsed = (_utcnow() - started).total_seconds() if started else 0
+                if elapsed >= threshold:
+                    self.store.emit_now(run_id, "long_running_warning", data={
+                        "phase": run["phase"], "elapsed_seconds": round(elapsed, 1),
+                        "threshold_seconds": threshold,
+                        "reason": f"当前阶段已运行 {elapsed / 60:.1f} 分钟，仍在继续",
+                    })
         silence_limit = float(self._limits(run).get("adaptive_silence_seconds") or 900)
         if silence_limit <= 0:
             return
@@ -5255,13 +5373,8 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
                     "kind": "turn_silence",
                     "silent_seconds": round(silent_for, 1),
                     "limit": silence_limit,
-                    "note": "长时间零实质增量静默，已触发软暂停（未强杀进程）",
+                    "reason": f"轮次 {turn_id} 已连续 {silent_for:.0f} 秒无实质输出，仍在等待",
                 },
-            )
-            self._soft_pause_run(
-                run_id,
-                reason=f"轮次 {turn_id} 已连续 {silent_for:.0f}s 无实质输出增量，已软暂停待机主确认",
-                detail={"turn_id": turn_id, "silent_seconds": round(silent_for, 1)},
             )
 
     def _check_limits(self, run: dict[str, Any]) -> None:
@@ -5270,6 +5383,9 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
         if fresh_run is None or fresh_run["phase"] in protocol.TERMINAL_PHASES:
             return
         run = fresh_run
+        if adaptive(run):
+            self._check_adaptive_progress(run)
+            return
         limits = self._limits(run)
         budget = limits.get("budget_max_total_tokens")
         if budget and int(budget) > 0:
@@ -5362,9 +5478,6 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
                         "scope": scope_mode,
                     },
                 )
-        if adaptive(run):
-            self._check_adaptive_progress(run)
-            return
         stall = float(run["limits"].get("stall_seconds") or 0)
         if stall and run["phase"] in {protocol.PHASE_EXPLORING, protocol.PHASE_EXCHANGING}:
             placeholders = ",".join("?" for _ in _HEARTBEAT_EVENTS)
@@ -5566,15 +5679,23 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
         snapshot = self.store.execution_manifest(run_id)
         if not snapshot or snapshot["signed"].get("workflow") != "branched":
             raise RunStateError("此运行没有已签发的分支")
+        handoff.validate_manifest(snapshot["signed"], approval_id=snapshot["approval_id"])
         if mode not in {None, "task", "retry_failed", "review_only", "rerun_scope"}:
             raise RunStateError(f"不支持的分支重试模式：{mode}")
         retry_failed = mode == "retry_failed"
         if retry_failed and task_id is not None:
             raise RunStateError("批量重试无需指定单个 task_id")
-        scope = next((s for s in snapshot["signed"]["scopes"] if s["id"] == scope_id), None)
+        scope, binding = handoff.binding_for_scope(snapshot, scope_id)
+        handoff.validate_manifest(binding["signed"], approval_id=binding["approval_id"])
         if scope is None:
             raise RunStateError(f"找不到签发范围 {scope_id}")
-        outcome = ((snapshot["published"] or {}).get("scopes") or {}).get(scope_id, {})
+        outcomes = (snapshot["published"] or {}).get("scopes") or {}
+        for other, _ in handoff.execution_bindings(snapshot):
+            if (other.get("repair_root_scope") == scope_id
+                    and (other.get("repair") or {}).get("continuation") == "original_session"
+                    and (outcomes.get(other["id"]) or {}).get("status") not in {"published", "failed", "partial", "blocked"}):
+                raise RunStateError("该范围的原会话正在隔离返修")
+        outcome = outcomes.get(scope_id, {})
         if outcome.get("status") not in ("failed", "partial") or run["paused"] or run["cancel_requested"]:
             raise RunStateError("只能对失败且未取消的范围重试")
         key = f"{run_id}:{scope_id}"
@@ -5591,7 +5712,10 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
             if mode == "review_only":
                 raise RunStateError("建档前失败的范围尚未产出工件，无法仅重跑验收")
             if task_id:
-                valid_task_ids = {f"{scope_id}-task-{i + 1}" for i in range(len(scope["tasks"]))}
+                valid_task_ids = {
+                    handoff.task_identity(scope_id, index, task)
+                    for index, task in enumerate(scope["tasks"], 1)
+                }
                 if task_id not in valid_task_ids:
                     raise RunStateError("任务 ID 不属于该范围的签发任务清单")
             with session_lock(f"approval-execution:{self.run_dir(run_id)}"):
@@ -5668,7 +5792,7 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
             return self.run_view(run_id)
 
         if record["request"].get("direct_adapter"):
-            scope = next((s for s in snapshot["signed"]["scopes"] if s["id"] == scope_id), None)
+            scope, binding = handoff.binding_for_scope(snapshot, scope_id)
             if scope is None:
                 raise RunStateError(f"找不到签发范围 {scope_id}")
             rerun_all = mode == "rerun_scope"
@@ -5746,7 +5870,7 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
             return self.run_view(run_id)
 
         if mode == "rerun_scope":
-            scope = next((s for s in snapshot["signed"]["scopes"] if s["id"] == scope_id), None)
+            scope, binding = handoff.binding_for_scope(snapshot, scope_id)
             if scope is None:
                 raise RunStateError(f"找不到签发范围 {scope_id}")
             try:
@@ -5796,6 +5920,7 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
                         for task in scope["tasks"]
                         for req in (task.get("requires_scope_files") or [])
                     ]
+                    req_scope_files.extend(scope.get("assembled_paths", []))
                     required_up_scopes = list(
                         dict.fromkeys(
                             [
@@ -5851,7 +5976,9 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
                         upstream_artifacts,
                         resubmit_fresh=True,
                         upstream_results=upstream_results,
-                        **({"review_context": snapshot["signed"]["review_context"]} if scope.get("task_review") else {}),
+                        **({"review_context": binding["signed"]["review_context"]} if scope.get("task_review") else {}),
+                        **({"handoff_manifest": binding["signed"]["handoff_manifest"]}
+                           if binding["signed"].get("handoff_manifest") else {}),
                     )
                     updated = self.store.dispatch(key) or {}
                     with self.store.tx() as conn:
@@ -5920,7 +6047,8 @@ class Scheduler(BranchWorkflow, LegacyWorkflowMixin, RecoveryMixin, ReadModelMix
             if run["phase"] != protocol.PHASE_COMPLETED or publication.get("workflow") != "branched":
                 raise RunStateError("请在分支执行结束后选型")
             result = publication["scopes"].get(scope_id, {})
-            if result.get("status") != "published" or result.get("result_sha256") != result_sha256:
+            if (result.get("status") != "published" or result.get("reconsideration_internal")
+                    or result.get("result_sha256") != result_sha256):
                 raise RunStateError("请选择一个已验收的交付范围及其结果哈希")
             for item in [*result["artifacts"], *result.get("shared_inputs", [])]:
                 path = pathlib.Path(item["absolute_path"])

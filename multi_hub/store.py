@@ -21,7 +21,7 @@ import sqlite3
 import threading
 from typing import Any, Iterable, Iterator, Sequence
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 def now_iso() -> str:
@@ -345,6 +345,18 @@ MIGRATIONS: list[tuple[int, str]] = [
     ),
     (6, "ALTER TABLE runs ADD COLUMN project_dir TEXT;"),
     (7, "ALTER TABLE turns ADD COLUMN provider_thinking_tokens INTEGER;"),
+    (
+        8,
+        """
+        CREATE TABLE execution_supplements (
+            run_id TEXT NOT NULL REFERENCES runs(run_id),
+            approval_id TEXT NOT NULL REFERENCES approvals(approval_id),
+            task_id TEXT NOT NULL,
+            signed_json TEXT NOT NULL,
+            PRIMARY KEY (run_id, task_id)
+        );
+        """,
+    ),
 ]
 
 
@@ -1905,8 +1917,23 @@ class Store:
         row = self.conn.execute("SELECT * FROM execution_manifests WHERE run_id=?", (run_id,)).fetchone()
         if row is None:
             return None
-        return {"approval_id": row["approval_id"], "signed": loads(row["signed_json"], {}),
-                "published": loads(row["published_json"], None)}
+        result = {"approval_id": row["approval_id"], "signed": loads(row["signed_json"], {}),
+                  "published": loads(row["published_json"], None)}
+        supplements = [
+            {"approval_id": item["approval_id"], "task_id": item["task_id"],
+             "signed": loads(item["signed_json"], {})}
+            for item in self.conn.execute(
+                "SELECT * FROM execution_supplements WHERE run_id=? ORDER BY rowid", (run_id,)
+            )
+        ]
+        if supplements:
+            result["supplements"] = supplements
+        return result
+
+    def pin_supplement(self, conn: sqlite3.Connection, run_id: str, approval_id: str,
+                       task_id: str, signed: dict) -> None:
+        conn.execute("INSERT INTO execution_supplements VALUES (?, ?, ?, ?)",
+                     (run_id, approval_id, task_id, dumps(signed)))
 
     def publish_execution(self, conn: sqlite3.Connection, run_id: str, manifest: dict) -> None:
         conn.execute("UPDATE execution_manifests SET published_json=? WHERE run_id=?", (dumps(manifest), run_id))

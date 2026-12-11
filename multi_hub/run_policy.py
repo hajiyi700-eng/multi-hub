@@ -10,8 +10,7 @@ def adaptive(run: dict) -> bool:
 def turn_timeout(run: dict) -> float | None:
     limits = run.get("limits") or {}
     if adaptive(run):
-        cap = limits.get("adaptive_turn_timeout_seconds")
-        return float(cap) if cap else None
+        return None
     return float(limits.get("turn_timeout_seconds") or 240)
 
 
@@ -28,11 +27,10 @@ def round_cap(run: dict) -> int | None:
 def adms_limits(run: dict) -> dict:
     limits = run.get("limits") or {}
     if adaptive(run):
-        cap_calls = limits.get("adaptive_max_tool_calls")
         return {
             "timeout_seconds": None,
             "checker_timeout_seconds": None,
             "stall_action": "warn",
-            "max_tool_calls": int(cap_calls) if cap_calls else None,
+            "max_tool_calls": None,
         }
     return {"timeout_seconds": int(limits.get("execution_wait_seconds") or 1800)}

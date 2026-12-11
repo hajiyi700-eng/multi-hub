@@ -235,6 +235,22 @@ class Api:
             return 200, {"run_id": run_id, "phase": view["phase"], "view": view}
         if action == "approve":
             return self.approve(run_id, head, body)
+        if action == "handoff-preview":
+            payload = _json_body(body)
+            return 200, self.scheduler.preview_handoff(
+                run_id,
+                plan_id=str(payload.get("plan_id") or ""),
+                version=_parse_int(payload.get("version"), None, name="version", minimum=1),
+                plan_sha256=str(payload.get("plan_sha256") or ""),
+                branches=payload.get("branches"),
+            )
+        if action == "handoff-supplement":
+            payload = _json_body(body)
+            return 200, self.scheduler.supplement_handoff(
+                run_id, str(payload.get("task_id") or ""), actor=self.operator_name,
+                parent_sha256=str(payload.get("parent_sha256") or ""),
+                clarification=payload.get("clarification"), acceptance=payload.get("acceptance"),
+            )
         if action == "compare":
             payload = _json_body(body)
             candidates = payload.get("candidates")
@@ -249,6 +265,39 @@ class Api:
                 route=payload.get("route"),
             )
             return 200, result
+        if action == "branches" and len(rest) == 3 and rest[2] == "repair":
+            payload = _json_body(body)
+            return 200, self.scheduler.queue_branch_repair(
+                run_id, rest[1], actor=self.operator_name, fingerprint=str(payload.get("fingerprint") or ""),
+                kind=str(payload.get("kind") or ""), paths=payload.get("paths"),
+                rationale=payload.get("rationale"), task_id=payload.get("task_id"),
+            )
+        if action == "branches" and len(rest) == 3 and rest[2] == "diagnose":
+            payload = _json_body(body)
+            fingerprint = str(payload.get("fingerprint") or "")
+            result = self.scheduler.diagnose_branch_repair(run_id, rest[1], fingerprint=fingerprint)
+            if payload.get("queue_repair") is True and result["kind"] in {
+                "targeted_subtask_repair", "branch_integration_repair"
+            }:
+                self.scheduler.queue_branch_repair(
+                    run_id, rest[1], actor="branch-review", fingerprint=fingerprint, kind=result["kind"],
+                    paths=result["paths"], rationale=result["rationale"], task_id=result.get("task_id"),
+                )
+                result = {**result, "repair_queued": True}
+            return 200, result
+        if action == "branches" and len(rest) == 3 and rest[2] == "review-probe":
+            payload = _json_body(body)
+            result = self.scheduler.diagnose_branch_repair(
+                run_id, rest[1], fingerprint=str(payload.get("fingerprint") or ""), diagnostic=True,
+            )
+            self.scheduler.retry_branch_task(run_id, rest[1], None, actor=self.operator_name, mode="review_only")
+            return 200, result
+        if action == "branches" and len(rest) == 3 and rest[2] == "reconsider":
+            payload = _json_body(body)
+            return 201, self.scheduler.open_reconsideration(
+                run_id, rest[1], fingerprint=str(payload.get("fingerprint") or ""),
+                assumption=payload.get("assumption"),
+            )
         if action == "branches" and len(rest) == 3 and rest[2] == "retry":
             payload = _json_body(body)
             view = self.scheduler.retry_branch_task(
@@ -381,6 +430,7 @@ class Api:
             approver=self.operator_name,
             note=payload.get("note"),
             branches=payload.get("branches"),
+            handoff_sha256=payload.get("handoff_sha256"),
         )
         return 200, {
             "run_id": run_id,

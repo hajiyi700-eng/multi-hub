@@ -514,6 +514,15 @@ class ReadModelMixin:
             },
             "phase": run["phase"],
             "delivery": snapshot["published"] if snapshot else None,
+            "handoff": ({
+                "manifest_sha256": snapshot["signed"]["handoff_manifest"]["manifest_sha256"],
+                "global_sha256": snapshot["signed"]["handoff_manifest"]["global_sha256"],
+                "supplements": [
+                    {"task_id": item["task_id"], "approval_id": item["approval_id"],
+                     "manifest_sha256": item["signed"]["handoff_manifest"]["manifest_sha256"]}
+                    for item in snapshot.get("supplements", [])
+                ],
+            } if snapshot and snapshot["signed"].get("handoff_manifest") else None),
             "selected_result": selections[-1]["payload"] if selections else None,
             "pause_state": pause_state,
             "hubs": hub_views,

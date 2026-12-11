@@ -287,6 +287,7 @@ class AdmsBridge:
         # The official DeepSeek route must not be pinned to Radeon Cloud by a
         # leftover experiment profile in the parent environment.
         env.pop("ADMS_EXPERIMENT_PROFILE", None)
+        env["MULTI_HUB_ADVISORY_RUNTIME"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
         if self.config.get("_config_path"):
@@ -676,6 +677,7 @@ class AdmsBridge:
                 state=D_LAUNCHING,
                 dispatch_id=None,
                 pid=None,
+                project_dir=str(project_dir),
                 jobs_path=str(jobs_path),
                 jobs_sha256=jobs_hash,
                 request_json=updated_request,

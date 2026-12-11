@@ -50,6 +50,8 @@ def write_discussion(store, run: dict, directory: pathlib.Path) -> pathlib.Path:
         "plans": store.plans(run_id),
         "approvals": store.approvals(run_id),
         "execution": snapshot["signed"] if snapshot else None,
+        "execution_supplements": snapshot.get("supplements", []) if snapshot else [],
+        "reconsideration": (run.get("limits") or {}).get("reconsideration"),
         "delivery": snapshot["published"] if snapshot else None,
     }
     lines = [

@@ -288,7 +288,7 @@ class WP02TaskReviewHardeningTests(unittest.TestCase):
 
 
 class WP03UnifiedBudgetAndSafetyCapsTests(unittest.TestCase):
-    def test_adaptive_respects_explicit_max_hub_rounds_and_safety_cap(self):
+    def test_adaptive_preserves_round_settings_without_runtime_caps(self):
         tmp = temp_dir()
         cfg = write_config(tmp)
         platform = Platform(cfg)
@@ -300,20 +300,23 @@ class WP03UnifiedBudgetAndSafetyCapsTests(unittest.TestCase):
             )
             run_default = platform.store.run(v_default["run"]["run_id"])
             self.assertEqual(round_cap(run_default), 12)
-            self.assertEqual(turn_timeout(run_default), 1800.0)
-            self.assertEqual(adms_limits(run_default)["max_tool_calls"], 120)
+            self.assertIsNone(turn_timeout(run_default))
+            self.assertIsNone(adms_limits(run_default)["max_tool_calls"])
 
             v_explicit = platform.scheduler.create_run(
                 task_body="explicit round cap",
                 profile="mock",
-                limits={"workflow": "branched", "max_hub_rounds": 2},
+                limits={"workflow": "branched", "max_hub_rounds": 2,
+                        "adaptive_turn_timeout_seconds": 1, "adaptive_max_tool_calls": 1},
             )
             run_explicit = platform.store.run(v_explicit["run"]["run_id"])
             self.assertEqual(round_cap(run_explicit), 2)
+            self.assertIsNone(turn_timeout(run_explicit))
+            self.assertIsNone(adms_limits(run_explicit)["max_tool_calls"])
         finally:
             platform.stop()
 
-    def test_branched_budget_counts_sub_and_checker_tokens_and_tiered_breakers(self):
+    def test_branched_usage_counts_sub_and_checker_tokens_without_pausing(self):
         tmp = temp_dir()
         cfg = write_config(tmp)
         platform = Platform(cfg)
@@ -389,16 +392,16 @@ class WP03UnifiedBudgetAndSafetyCapsTests(unittest.TestCase):
                     },
                 )
 
-            # Total = hub(3000) + sub(3000) + checker(1500) = 7500 (75% of 10000 -> warn)
+            # Total = hub(3000) + sub(3000) + checker(1500) = 7500.
             roles = platform.scheduler.usage_by_role(run_id)
             self.assertEqual(roles["budget_scope_mode"], "all_roles")
             self.assertEqual(roles["budget_used_tokens"], 7500)
             platform.scheduler._check_limits(platform.store.run(run_id))
             types = platform.event_types(run_id)
-            self.assertIn("budget_warning", types)
+            self.assertNotIn("budget_warning", types)
             self.assertNotIn("soft_pause_triggered", types)
 
-            # Push sub usage by +1700 -> total 9200 (92% -> soft_pause)
+            # Usage can exceed both historical breaker thresholds.
             with platform.store.tx() as conn:
                 platform.store.update_dispatch(
                     conn,
@@ -415,10 +418,10 @@ class WP03UnifiedBudgetAndSafetyCapsTests(unittest.TestCase):
                 )
             platform.scheduler._check_limits(platform.store.run(run_id))
             types = platform.event_types(run_id)
-            self.assertIn("soft_pause_triggered", types)
-            self.assertTrue(platform.store.run(run_id)["pause_requested"])
+            self.assertNotIn("soft_pause_triggered", types)
+            self.assertFalse(platform.store.run(run_id)["pause_requested"])
 
-            # Clear pause and push over 100% -> 10500 (> 10000 -> budget_exceeded)
+            # Push the total over the historical budget of 10000.
             with platform.store.tx() as conn:
                 platform.store.update_run(conn, run_id, pause_requested=0, paused=0)
                 platform.store.update_dispatch(
@@ -436,8 +439,9 @@ class WP03UnifiedBudgetAndSafetyCapsTests(unittest.TestCase):
                 )
             platform.scheduler._check_limits(platform.store.run(run_id))
             types = platform.event_types(run_id)
-            self.assertIn("budget_exceeded", types)
-            self.assertEqual(platform.store.run(run_id)["phase"], "failed")
+            self.assertNotIn("budget_exceeded", types)
+            self.assertEqual(platform.scheduler.usage_by_role(run_id)["budget_used_tokens"], 10500)
+            self.assertNotEqual(platform.store.run(run_id)["phase"], "failed")
         finally:
             platform.stop()
 

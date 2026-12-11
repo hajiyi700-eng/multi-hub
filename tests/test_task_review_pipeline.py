@@ -210,7 +210,8 @@ class TaskReviewPipelineTests(unittest.TestCase):
         self.assertEqual(scope["task_review"], policy)
         project = self.root / "adms"
         key = "review-test"
-        scheduler._submit_branch_scope(run, scope, key, project, {}, review_context=signed["review_context"])
+        scheduler._submit_branch_scope(run, scope, key, project, {}, review_context=signed["review_context"],
+                                       handoff_manifest=signed["handoff_manifest"])
 
         def completed():
             record = scheduler.bridge.poll(key)

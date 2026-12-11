@@ -903,7 +903,8 @@ class Item7InterruptDirectCheckTreeTests(unittest.TestCase):
                 events = platform.store.events(run_id)
                 int_events = [e for e in events if e["type"] == "interrupt_requested"]
                 self.assertTrue(int_events)
-                self.assertIn(check_pid, int_events[-1]["data"]["killed"])
+                audit = int_events[-1]["data"]
+                self.assertIn(check_pid, audit["killed"] + audit["already_exited"])
                 self.assertFalse(any(e["type"] == "dispatch_collected" for e in events))
             finally:
                 platform.stop()

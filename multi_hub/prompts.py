@@ -62,6 +62,8 @@ ACTION_CONTRACT_START = """## 输出契约（必须遵守）
    说明：产物路径写相对路径（如 out/report.md），平台会自动落到该任务自己的工作区；
    验证某条反例时填 `challenge_id`，例如 `chg_0001`。验证硬约束时可附 `constraint_refs`。
    子任务权限默认沿用项目。产物经确定性检查及平台独立审查。
+   对会影响签发的硬约束验证可填 "version_bound":true；复核已阻塞的历史证据时填 rechecks_evidence_id，并重放收到的原验收命令。
+   需要自动复核时，引用机主配置的 replay_verifier，并用 recheck_anchor 的 path 和 runtime_files 指明当前候选的参考锚点和运行期输入。
 6. resolution —— 给反例结案
    {"kind":"resolution","about":"chg_0001","status":"resolved",
     "reason":"依据","evidence_ids":["ev-0003"],"card":{"headline":"..."}}
@@ -255,6 +257,12 @@ BRANCH_PROPOSALS = """把每个可独立表决的共用改进或可单独试验�
     "acceptance":["可核对的验收项"],"checks":[{"argv":["python","-m","unittest"]}],
     "inputs":[],"depends_on":[],"requires_common":[],"stage":0}]
 inputs 写任务项目中需要读取的已有文件相对路径。depends_on 写同包输出路径。requires_common 写所需的共用输出路径。
+task_key 填稳定的英文标识；execution_anchor 写出源码契约、状态不变量、接口或输入输出示例。
+interfaces 填直接依赖的接口契约，evidence_ids 填适用证据。关键条件须机主确定时，在 needs_detail 写明待定事项。
+需要给分支预先保留公共注册或胶水文件时，在提案的 integration_write_paths 中列出具体路径。
+重议时用 changed_artifacts 和 changed_contracts 声明改变的工件路径与一期接口契约。
+用 artifact_dispositions 中的 path、state、verification_task_key 或 verifier 指定旧工件的核验归属。
+任务用 requires_retained 声明必须先通过核验的旧工件。继续一期候选时，沿用 checkpoint.json 的 decision_key。
 revision 要跟上该版本完整的执行任务清单。暂不能执行的方案保留原文。最终由平台直接对原文逐项计票。
 """
 

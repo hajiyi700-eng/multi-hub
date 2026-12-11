@@ -287,6 +287,7 @@ class TokenBudget:
         self._used=0
         self._usage_lock=threading.Lock()
     def effective_limit(self):
+        if os.environ.get("MULTI_HUB_ADVISORY_RUNTIME")=="1":return None
         env=os.environ.get("ADMS_MAX_TOTAL_TOKENS")
         if env is not None and str(env).strip():
             try:return _positive_int(env,"ADMS_MAX_TOTAL_TOKENS")
@@ -2969,13 +2970,16 @@ def _run_one_attempt(root, job, name, role="subagent"):
                         proc.stdin.close()
                     except OSError:
                         pass
-                result["status"]=monitor_process(proc,execution/"events.jsonl",job.get("timeout_seconds",1800),job.get("stall_seconds",300),
+                advisory_runtime=os.environ.get("MULTI_HUB_ADVISORY_RUNTIME")=="1"
+                result["status"]=monitor_process(proc,execution/"events.jsonl",
+                    None if advisory_runtime else job.get("timeout_seconds",1800),job.get("stall_seconds",300),
                     lambda elapsed,idle,size:progress(root,name,"running",role=role,pid=proc.pid,elapsed_seconds=elapsed,idle_seconds=idle,event_bytes=size,
                                                      last_activity=recent_activity(execution/"events.jsonl")),
-                    stall_action=job.get("stall_action","warn"),result=result,root=root,workspace=name,role=role,
+                    stall_action="warn" if advisory_runtime else job.get("stall_action","warn"),
+                    result=result,root=root,workspace=name,role=role,
                     stage=stage,attempt=attempt,dispatch=dispatch,run_id=run_id,
                     tool_guard=scan_checker_tool_call if role=="checker" else None,
-                    max_tool_calls=job.get("max_tool_calls",12 if role=="checker" else 24),
+                    max_tool_calls=None if advisory_runtime else job.get("max_tool_calls",12 if role=="checker" else 24),
                     cancel_path=workspace/"cancel.requested" if role=="planning-peer" else None)
                 result["exit_code"]=proc.returncode
                 if result.get("status")=="tool_denied":result["tool_guard_denied"]=True
@@ -4908,6 +4912,7 @@ def _controlled_check_cwd(root,cwd):
     return any(fnmatch.fnmatch(first,pattern.casefold()) for pattern in SNAPSHOT_CONTROLLED_CWD_PATTERNS)
 
 def _check_timeout(spec):
+    if os.environ.get("MULTI_HUB_ADVISORY_RUNTIME")=="1":return None
     value=spec.get("timeout_seconds",60)
     if value is None:return None
     if isinstance(value,bool) or not isinstance(value,(int,float)) or value<=0:return 60
